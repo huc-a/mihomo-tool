@@ -1,0 +1,12 @@
+# Local configuration and runtime data
+config.yaml
+config-*.yaml
+tool-data.json
+tool-undo.json
+tool-process.json
+mihomo*.log
+mihomo*.log.*
+tool-log.txt
+cache.db
+mihomo.exe
+*.bak

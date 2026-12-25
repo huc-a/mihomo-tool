@@ -1,15 +1,4 @@
-﻿# ============================================================
-# Mihomo 住宅组合工具 (Windows 本地版) v15 无头版 + 单独端口 + 默认读 config.yaml + 自动写回 + 添加时可自定义名称 + 列表可重命名 + 组合/端口可修改 + 组合出口代理名可自定义/可重命名 + 组合列表可多选批量删除
-# 功能: 节点链接转换 / 代理链接转换 / 组合或单独生成配置 / 启动停止
-# 配置文件固定就叫 config.yaml, 不用加载、不用填文件名、没有预览/保存/复制按钮: 工具启动时默认自动读取同文件夹的 config.yaml 装入列表; 列表有任何改动(转换/删除/添加端口/删除端口)都会自动写回同文件夹的 config.yaml; 第 4 页检查/启动也直接用这个 config.yaml
-# 第 3 页三种端口: 组合(高速节点->住宅IP) / 仅高速节点单独一个端口 / 仅住宅IP单独一个端口, 不用组合也行
-# 日志: 窗口底部全局日志面板 + 同文件夹 tool-log.txt 落盘
-# 用法: 本文件与 mihomo.exe 放同一文件夹, 直接启动本 ps1 即可, 全程无头:
-#       启动瞬间先藏掉并脱离控制台, 再以 CreateNoWindow(不分配控制台)方式
-#       在后台重拉一个只跑 GUI 的进程, 不留 cmd / PowerShell 黑窗, 不用再靠 vbs 中转。
-# 注意: 启动本工具不会顺带启动 Mihomo, Mihomo 只在第 4 页手动点「启动 Mihomo」才跑。
-# 数据: 列表自动存同文件夹 tool-data.json
-# ============================================================
+﻿# Mihomo 住宅组合工具 · 素材库、端口与运行管理
 param([switch]$Detached)
 $ErrorActionPreference = 'Stop'
 # ---- 无头隐藏(第一段, 必须是脚本最先执行的代码) ----
@@ -66,6 +55,12 @@ $script:Combos     = New-Object System.Collections.ArrayList
 $script:MihomoProc = $null
 $script:LogBox     = $null
 $script:ExitLogged = $false
+$directoryBytes = [Text.Encoding]::UTF8.GetBytes($script:BaseDir.ToUpperInvariant())
+$directoryId = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($directoryBytes)).Replace('-','')
+$guiLock = New-Object Threading.Mutex($false, ("Local\MihomoTool-" + $directoryId))
+try { $entered = $guiLock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $entered = $true }
+if (-not $entered) { [void][Windows.Forms.MessageBox]::Show('此目录的工具窗口已打开。','Mihomo'); return }
+$script:OwnerFile = Join-Path $script:BaseDir 'tool-process.json'
 function Write-ErrLog([string]$msg) {
     try { Add-Content -LiteralPath $script:ErrorLog -Value ("[{0}] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $msg) -Encoding UTF8 } catch {}
 }
@@ -73,6 +68,7 @@ function Add-Log([string]$level, [string]$msg) {
     $line = "[{0}] [{1}] {2}" -f (Get-Date -Format 'HH:mm:ss'), $level, $msg
     try { Add-Content -LiteralPath $script:ToolLog -Value ("[{0}] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), "[$level] $msg") -Encoding UTF8 } catch {}
     if ($level -eq 'ERROR') { Write-ErrLog $msg }
+    if ($lblLatest) { $lblLatest.Text = "$line" }
     if ($null -ne $script:LogBox) {
         try {
             $color = [System.Drawing.Color]::Gainsboro
@@ -775,6 +771,7 @@ function Build-Config() {
         foreach ($c in $script:Combos) { $k2 = 'combo'; if ($c.PSObject.Properties['Kind'] -and $c.Kind) { $k2 = [string]$c.Kind }; if ($k2 -eq 'res-solo' -and $c.ResName -eq $r.Name -and $c.ProxyName -eq $r.Name) { $isSolo = $true; break } }
         if ($isSolo -and -not $groupSeen.ContainsKey([string]$r.Name)) { $groupSeen[[string]$r.Name] = $true; [void]$L.Add("      - $(QY $r.Name)") }
     }
+    if ($groupSeen.Count -eq 0) { [void]$L.Add('      - DIRECT') }
     [void]$L.Add('')
     [void]$L.Add('listeners:')
     foreach ($c in $script:Combos) {
@@ -788,30 +785,202 @@ function Build-Config() {
     [void]$L.Add('  - MATCH,PROXY')
     return ($L -join "`r`n")
 }
-function Write-ConfigAuto([string]$reason) {
+function Write-AtomicText([string]$path, [string]$value, [switch]$CreateOnly) {
+    $tmp = "$path.$([Guid]::NewGuid().ToString('N')).tmp"
     try {
-        if ((Repair-ComboPorts '写入 config.yaml 前') -gt 0) { Save-State }
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::WriteAllText($script:ConfigFile, (Build-Config), $utf8NoBom)
-        Log-Ok "已自动写入 config.yaml（$reason）：$($script:ConfigFile)"
-    } catch { Log-Error "自动写入 config.yaml 失败：$($_.Exception.Message)" }
+        [IO.File]::WriteAllText($tmp, $value, (New-Object Text.UTF8Encoding($false)))
+        if (-not $CreateOnly -and [IO.File]::Exists($path)) { [IO.File]::Replace($tmp, $path, [System.Management.Automation.Language.NullString]::Value, $true) }
+        else { [IO.File]::Move($tmp, $path) }
+    } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
 }
-function Save-State() {
+function Get-LibraryJson {
+    return ([ordered]@{ fast=@($script:FastNodes); res=@($script:ResProxies); combos=@($script:Combos) } | ConvertTo-Json -Depth 6)
+}
+function Set-LibraryJson([string]$json) {
+    $data = $json | ConvertFrom-Json
+    foreach ($key in @('fast','res','combos')) {
+        if ($null -eq $data.PSObject.Properties[$key]) { throw "素材库缺少字段 $key" }
+    }
+    $script:FastNodes.Clear(); $script:ResProxies.Clear(); $script:Combos.Clear()
+    foreach ($n in $data.fast) { if ($n) { [void]$script:FastNodes.Add($n) } }
+    foreach ($r in $data.res) { if ($r) { [void]$script:ResProxies.Add($r) } }
+    foreach ($c in $data.combos) {
+        if (-not $c.PSObject.Properties['Kind']) { $c | Add-Member NoteProperty Kind 'combo' }
+        [void]$script:Combos.Add($c)
+    }
+}
+function Get-FileDigest([string]$path) {
+    if ([IO.File]::Exists($path)) {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { return [BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($path))).Replace('-','') }
+        finally { $sha.Dispose() }
+    }
+    return ''
+}
+function Get-TextDigest([string]$value) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($value))).Replace('-','') }
+    finally { $sha.Dispose() }
+}
+function Restore-PendingSave {
+    if (-not [IO.File]::Exists($script:PendingFile)) { return }
+    $pending = [IO.File]::ReadAllText($script:PendingFile) | ConvertFrom-Json
+    $allowed = @((Join-Path $script:BaseDir 'config.yaml'),(Join-Path $script:BaseDir 'tool-config.yaml'))
+    if ($pending.target -notin $allowed) { throw '待恢复记录的配置路径无效' }
+    $diskData = Get-FileDigest $script:DataFile; $diskConfig = Get-FileDigest $pending.target
+    if ($diskData -eq $pending.after -and $diskConfig -eq $pending.afterConfig) {
+        Write-AtomicText $script:UndoFile ($pending | ConvertTo-Json -Depth 4)
+    } elseif ($diskData -eq $pending.before -and $diskConfig -eq $pending.afterConfig) {
+        if ($pending.existed) { Write-AtomicText $pending.target $pending.config }
+        elseif ([IO.File]::Exists($pending.target)) { [IO.File]::Delete($pending.target) }
+    } elseif ($diskData -ne $pending.before -or $diskConfig -ne $pending.beforeConfig) {
+        throw '上次保存中断后文件另有改动。请核对 tool-pending.json 与当前文件。'
+    }
+    [IO.File]::Delete($script:PendingFile)
+    Log-Info '已恢复上次中断的保存'
+}
+function Get-ConfigBlock([string]$content, [string]$key) {
+    return [regex]::Match($content, "(?m)^" + [regex]::Escape($key) + ":[^\r\n]*(?:\r?\n(?:[ \t][^\r\n]*|(?=\r?$)))*")
+}
+function New-ConfigText {
+    $generated = Build-Config
+    if (-not [IO.File]::Exists($script:ConfigFile)) { return $generated }
+    $content = [IO.File]::ReadAllText($script:ConfigFile)
+    if (-not $content.StartsWith('# 由 Mihomo 住宅组合工具生成')) {
+        throw [NotSupportedException]::new('当前 YAML 来自外部。')
+    }
+    # 只替换工具生成的代理、监听器及默认选择组。其余顶层设置原样保留。
+    foreach ($key in @('proxies','listeners','proxy-groups')) {
+        $block = Get-ConfigBlock $content $key
+        if (-not $block.Success) { throw [NotSupportedException]::new("当前 YAML 缺少 $key 区段。") }
+        if ($key -eq 'proxy-groups' -and $block.Value.TrimEnd() -notmatch '(?s)^proxy-groups:\s*- name: PROXY\s+type: select\s+proxies:(?:\r?\n      - [^\r\n]+)*$') {
+            throw [NotSupportedException]::new('当前 YAML 包含自定义策略组。')
+        }
+        $replacement = (Get-ConfigBlock $generated $key).Value.TrimEnd()
+        $content = $content.Remove($block.Index,$block.Length).Insert($block.Index,$replacement + "`r`n")
+    }
+    return $content
+}
+function Test-ConfigFile([string]$path) {
+    $exe = $txtRunExe.Text
+    if (-not [IO.File]::Exists($exe)) { throw '找不到 Mihomo，请在运行页选择程序。' }
+    $info = New-Object Diagnostics.ProcessStartInfo
+    $info.FileName = $exe
+    $info.Arguments = '-t -d "' + $script:BaseDir + '" -f "' + $path + '"'
+    $info.UseShellExecute = $false; $info.CreateNoWindow = $true
+    $info.RedirectStandardError = $true; $info.RedirectStandardOutput = $true
+    $proc = [Diagnostics.Process]::Start($info)
     try {
-        $data = [ordered]@{ fast = @($script:FastNodes); res = @($script:ResProxies); combos = @($script:Combos) }
-        ($data | ConvertTo-Json -Depth 5) | Set-Content -LiteralPath $script:DataFile -Encoding UTF8
-    } catch { Log-Error "保存数据失败: $($_.Exception.Message)" }
+        $stdout = $proc.StandardOutput.ReadToEndAsync(); $stderr = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit(8000)) { $proc.Kill(); throw '内核校验超时' }
+        $message = ($stdout.Result + $stderr.Result).Trim()
+        if ($proc.ExitCode -ne 0) { throw "内核校验失败：$message" }
+        return $message
+    } finally { $proc.Dispose() }
 }
-function Load-State() {
-    if (-not (Test-Path -LiteralPath $script:DataFile)) { return }
+function Confirm-SeparateConfig([string]$detail) {
+    $prompt = "$detail`r`n`r`n是否将本次修改另存为 tool-config.yaml，并用它作为工具的运行配置？原文件将保留。"
+    return [Windows.Forms.MessageBox]::Show($form,$prompt,'另存为工具配置','YesNo','Question') -eq 'Yes'
+}
+function Save-Change([string]$reason, [string]$restoreConfig, [switch]$Restore, [switch]$RemoveConfig, [switch]$Deletion) {
+    $candidate = Join-Path $script:BaseDir ("check-" + [Guid]::NewGuid().ToString('N') + '.yaml')
+    $wasWritten = $false
+    $prepared = $false
+    $previousPath = $script:ConfigFile; $previousDigest = $script:ConfigDigest
+    $hadConfig = [IO.File]::Exists($script:ConfigFile)
     try {
-        $data = Get-Content -LiteralPath $script:DataFile -Raw -Encoding UTF8 | ConvertFrom-Json
-        foreach ($x in @($data.fast))   { if ($x) { [void]$script:FastNodes.Add([PSCustomObject]@{ Name = $x.Name; Proto = $x.Proto; Addr = $x.Addr; Yaml = $x.Yaml }) } }
-        foreach ($x in @($data.res))    { if ($x) { [void]$script:ResProxies.Add([PSCustomObject]@{ Name = $x.Name; Proto = $x.Proto; Addr = $x.Addr; Yaml = $x.Yaml }) } }
-        foreach ($x in @($data.combos)) { if ($x) { $kind = 'combo'; if ($x.PSObject.Properties['Kind'] -and $x.Kind) { $kind = [string]$x.Kind }; $fn = ''; if ($x.FastName) { $fn = [string]$x.FastName }; $rn = ''; if ($x.ResName) { $rn = [string]$x.ResName }; [void]$script:Combos.Add([PSCustomObject]@{ Kind = $kind; FastName = $fn; ResName = $rn; ProxyName = $x.ProxyName; Listener = $x.Listener; Port = [int]$x.Port }) } }
-    } catch { Write-ErrLog "读取数据失败: $($_.Exception.Message)" }
-    [void](Repair-ComboPorts '读取上次保存的数据时')
+        if ((Get-FileDigest $script:DataFile) -ne $script:DataDigest -or (Get-FileDigest $script:ConfigFile) -ne $script:ConfigDigest) {
+            throw '磁盘文件已被其他程序修改，请重新打开工具核对后再保存。'
+        }
+        $oldConfig = ''; if ($hadConfig) { $oldConfig = [IO.File]::ReadAllText($script:ConfigFile) }
+        if ($Restore) { $next = $restoreConfig }
+        else {
+            try { $next = New-ConfigText }
+            catch [NotSupportedException] {
+                $sidecar = Join-Path $script:BaseDir 'tool-config.yaml'
+                if ([IO.File]::Exists($sidecar)) { throw "$($_.Exception.Message) tool-config.yaml 已存在，请先核对该文件。" }
+                if (-not (Confirm-SeparateConfig $_.Exception.Message)) { throw '已取消另存' }
+                if ([IO.File]::Exists($sidecar)) { throw 'tool-config.yaml 已存在，请重新核对文件。' }
+                $script:ConfigFile = $sidecar; $script:ConfigDigest = ''
+                $oldConfig = ''; $hadConfig = $false
+                $next = Build-Config
+            }
+        }
+        $updateConfig = $Restore -or $previousPath -ne $script:ConfigFile -or $hadConfig -or $script:Combos.Count -gt 0 -or $script:FastNodes.Count -gt 0
+        if (-not $RemoveConfig -and $updateConfig -and $next -cne $oldConfig) {
+            [IO.File]::WriteAllText($candidate,$next,(New-Object Text.UTF8Encoding($false)))
+            [void](Test-ConfigFile $candidate)
+        }
+        $library = Get-LibraryJson
+        $nextDigest = if ($RemoveConfig) { '' } elseif ($updateConfig -and $next -cne $oldConfig) { Get-TextDigest $next } else { $script:ConfigDigest }
+        $history = [ordered]@{ library=$script:CommittedLibrary; config=$oldConfig; existed=$hadConfig; target=$script:ConfigFile
+            before=$script:DataDigest; beforeConfig=$script:ConfigDigest; after=(Get-TextDigest $library); afterConfig=$nextDigest }
+        $historyText = $history | ConvertTo-Json -Depth 4
+        if ([IO.File]::Exists($script:PendingFile)) { throw '上次保存的恢复记录仍在，请重开工具完成恢复' }
+        Write-AtomicText $script:PendingFile $historyText
+        $prepared = $true
+        if ($RemoveConfig -and $hadConfig) { [IO.File]::Delete($script:ConfigFile); $wasWritten = $true }
+        elseif ($updateConfig -and $next -cne $oldConfig) {
+            Write-AtomicText $script:ConfigFile $next -CreateOnly:(-not $hadConfig)
+            $wasWritten = $true
+        }
+        Write-AtomicText $script:DataFile $library
+        $script:CommittedLibrary = $library
+        $script:DataDigest = $history.after
+        $script:ConfigDigest = $history.afterConfig
+        $script:TestResults.Clear()
+        try {
+            $undoDelete.Visible = $false
+            Write-AtomicText $script:UndoFile $historyText
+            $undoDelete.Visible = [bool]$Deletion
+            [IO.File]::Delete($script:PendingFile)
+        } catch { Log-Warn '修改已保存，撤销快照将在下次打开时恢复' }
+        if ($RemoveConfig -and $script:ConfigFile -eq (Join-Path $script:BaseDir 'tool-config.yaml')) {
+            $script:ConfigFile = Join-Path $script:BaseDir 'config.yaml'
+            $script:ConfigDigest = Get-FileDigest $script:ConfigFile
+        }
+        $lblCfgPath.Text = "当前配置  $script:ConfigFile"
+        Log-Ok "$reason，素材库已保存"
+        return $true
+    } catch {
+        $msg = $_.Exception.Message
+        if ($wasWritten) {
+            if ($hadConfig) { Write-AtomicText $script:ConfigFile $oldConfig } else { [IO.File]::Delete($script:ConfigFile) }
+        }
+        if ($prepared -and [IO.File]::Exists($script:PendingFile)) { [IO.File]::Delete($script:PendingFile) }
+        $script:ConfigFile = $previousPath; $script:ConfigDigest = $previousDigest
+        Set-LibraryJson $script:CommittedLibrary
+        Log-Error "$reason 未保存：$msg"
+        return $false
+    } finally {
+        Update-RunActions
+        Stop-ExitTests
+        if ([IO.File]::Exists($candidate)) { [IO.File]::Delete($candidate) }
+        Fill-ListView $lvFast $script:FastNodes
+        Fill-ListView $lvRes $script:ResProxies
+        Refresh-ComboBoxes
+    }
 }
+function Initialize-Library {
+    $script:UndoFile = Join-Path $script:BaseDir 'tool-undo.json'
+    $script:PendingFile = Join-Path $script:BaseDir 'tool-pending.json'
+    Restore-PendingSave
+    $sidecar = Join-Path $script:BaseDir 'tool-config.yaml'
+    if ([IO.File]::Exists($sidecar) -and [IO.File]::ReadAllText($sidecar).StartsWith('# 由 Mihomo 住宅组合工具生成')) { $script:ConfigFile = $sidecar }
+    if ([IO.File]::Exists($script:DataFile)) {
+        Set-LibraryJson ([IO.File]::ReadAllText($script:DataFile))
+    } elseif ([IO.File]::Exists($script:ConfigFile)) {
+        [void](Load-ConfigYamlOnStart)
+    }
+    $script:CommittedLibrary = Get-LibraryJson
+    $script:DataDigest = Get-FileDigest $script:DataFile
+    $script:ConfigDigest = Get-FileDigest $script:ConfigFile
+    Fill-ListView $lvFast $script:FastNodes; Fill-ListView $lvRes $script:ResProxies
+    Refresh-ComboBoxes
+    $lblCfgPath.Text = "当前配置  $script:ConfigFile"
+}
+
+
 # ---------------- 界面样式与控件工厂 ----------------
 $script:ClrPrimary = [System.Drawing.Color]::FromArgb(37, 99, 235)
 $script:ClrDanger  = [System.Drawing.Color]::FromArgb(220, 38, 38)
@@ -849,8 +1018,8 @@ function New-Btn($parent, [string]$text, [int]$x, [int]$y, [int]$w, [string]$sty
 function New-Txt($parent, [int]$x, [int]$y, [int]$w, [int]$h, [bool]$multi) {
     $t = New-Object System.Windows.Forms.TextBox
     $t.Location = New-Object System.Drawing.Point($x, $y)
-    $t.Size = New-Object System.Drawing.Size($w, $h)
     $t.Multiline = $multi
+    $t.Size = New-Object System.Drawing.Size($w, $h)
     $t.BorderStyle = 'FixedSingle'
     if ($multi) { $t.ScrollBars = 'Vertical' }
     [void]$parent.Controls.Add($t)
@@ -867,7 +1036,7 @@ function New-ListView($parent, [int]$x, [int]$y, [int]$w, [int]$h) {
     [void]$lv.Columns.Add('地址', 462)
     $lv.Anchor = 'Top,Left,Right'
     [void]$parent.Controls.Add($lv)
-    return $lv
+    return ,$lv
 }
 function Fill-ListView($lv, $list) {
     $lv.Items.Clear()
@@ -917,10 +1086,10 @@ function New-Tab([string]$title) {
     [void]$tabs.TabPages.Add($p)
     return $p
 }
-$tabNode  = New-Tab '  1. 节点转换器  '
-$tabProxy = New-Tab '  2. 代理链接转换器  '
-$tabCombo = New-Tab '  3. 组合与配置  '
-$tabRun   = New-Tab '  4. 启动 Mihomo  '
+$tabNode  = New-Tab '  高速节点  '
+$tabProxy = New-Tab '  住宅 IP  '
+$tabCombo = New-Tab '  端口管理  '
+$tabRun   = New-Tab '  运行管理  '
 $logGroup = New-Object System.Windows.Forms.GroupBox
 $logGroup.Text = '运行日志（同时保存到同文件夹 tool-log.txt）'
 $logGroup.Location = New-Object System.Drawing.Point(10, 668)
@@ -954,7 +1123,7 @@ $btnLogOpen.Add_Click({
 })
 $btnLogDir.Add_Click({ Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $script:BaseDir + '"') })
 # ---- 页签1: 节点转换器 ----
-[void](New-Lbl $tabNode '粘贴 v2rayN 节点链接，一行一条（vmess / vless / trojan / ss / hysteria2 / tuic），长链接被换行拆断会自动拼回：' 12 10 1040 $true)
+[void](New-Lbl $tabNode '节点链接 · 每行一条（VMess / VLESS / Trojan / SS / Hysteria2 / TUIC）' 12 10 1040 $true)
 $txtNodeIn = New-Txt $tabNode 12 34 1040 62 $true
 $txtNodeIn.Anchor = 'Top,Left,Right'
 [void](New-Lbl $tabNode '自定义名称（可选）：' 12 104 150 $true)
@@ -965,12 +1134,12 @@ $btnNodeAdd = New-Btn $tabNode '转换并加入列表' 12 152 160 'primary'
 $btnNodeDemo = New-Btn $tabNode '填入示例' 182 152 100
 $btnNodeClear = New-Btn $tabNode '清空输入' 292 152 100
 $lblNodeMsg = New-Lbl $tabNode '就绪' 408 150 644 $false 36
-[void](New-Lbl $tabNode '高速节点列表（点一行，下面看这条的 YAML）：' 12 190 1040 $true)
+[void](New-Lbl $tabNode '高速节点' 12 190 1040 $true)
 $lvFast = New-ListView $tabNode 12 214 1040 126
 $btnFastDel = New-Btn $tabNode '删除选中' 12 348 110 'danger'
 $btnFastCopy = New-Btn $tabNode '复制这条 YAML' 132 348 140
 $btnFastRename = New-Btn $tabNode '重命名选中' 282 348 110
-[void](New-Lbl $tabNode '选中节点的 YAML 预览：' 402 352 300 $true)
+
 $txtFastYaml = New-Txt $tabNode 12 384 1040 172 $true
 $txtFastYaml.ReadOnly = $true; $txtFastYaml.Font = $script:FontMono
 $txtFastYaml.Anchor = 'Top,Bottom,Left,Right'
@@ -1011,8 +1180,7 @@ $btnFastRename.Add_Click({
     }
     Fill-ListView $lvFast $script:FastNodes
     Refresh-ComboBoxes
-    Save-State
-    Write-ConfigAuto '重命名高速节点后'
+    if (-not (Save-Change '重命名高速节点后')) { return }
     Log-Ok "高速节点已重命名：$oldName -> $newName（组合引用已同步）"
 })
 $btnNodeClear.Add_Click({ $txtNodeIn.Text = ''; Log-Info '节点输入框已清空' })
@@ -1020,41 +1188,17 @@ $btnNodeDemo.Add_Click({
     $txtNodeIn.Text = "vless://8d3cd487-0000-4000-8000-000000000000@104.18.187.49:443?security=tls&sni=example.com&type=ws&host=example.com&path=%2Fws#示例-LAX-443-WS-TLS"
     Log-Info '已填入一条 vless 示例（假节点，只用来试转换）'
 })
-$btnNodeAdd.Add_Click({
-    $lines = Split-InputLinks $txtNodeIn.Text $true
-    if ($lines.Count -eq 0) { $lblNodeMsg.Text = '输入是空的'; Log-Warn '节点转换：输入为空'; return }
-    $customName = $txtNodeCustomName.Text.Trim()
-    if ([string]::IsNullOrWhiteSpace($customName)) { Log-Info "节点转换开始：共 $($lines.Count) 条（用链接自带名字）" }
-    else { Log-Info "节点转换开始：共 $($lines.Count) 条，自定义名称：$customName" }
-    $ok = 0; $idx = 0
-    foreach ($line in $lines) {
-        $idx++
-        try {
-            $obj = Parse-NodeLink $line
-            $parsedName = $obj.Name
-            $want = Get-CustomDesiredName $customName $lines.Count $idx $parsedName
-            $obj.Name = Ensure-UniqueNameAnywhere $want $null
-            if ($obj.Name -ne $parsedName) { $obj.Yaml = Rename-YamlName $obj.Yaml $obj.Name }
-            [void]$script:FastNodes.Add($obj); $ok++
-            Log-Ok "节点 + $($obj.Proto)  $($obj.Name)  $($obj.Addr)"
-        } catch { Log-Error "节点转换失败：$($_.Exception.Message)" }
-    }
-    Fill-ListView $lvFast $script:FastNodes
-    Refresh-ComboBoxes
-    Save-State
-    if ($ok -gt 0) { Write-ConfigAuto '新增高速节点后'; $txtNodeCustomName.Text = '' }
-    $lblNodeMsg.Text = "本次新增 $ok 条，失败 $($lines.Count - $ok) 条（详情看底部日志）"
-    if ($ok -gt 0) { Log-Ok "节点转换完成：新增 $ok 条，高速节点共 $($script:FastNodes.Count) 条" }
-})
+$btnNodeAdd.Add_Click({ Import-Links $true })
 $btnFastDel.Add_Click({
     if ($lvFast.SelectedItems.Count -eq 0) { Log-Warn '删除节点：还没选中任何一行'; return }
     $obj = $lvFast.SelectedItems[0].Tag
+    $used = @($script:Combos | Where-Object { $_.FastName -eq $obj.Name } | ForEach-Object { $_.Port })
+    if ($used.Count) { Log-Warn ("该素材被端口 " + ($used -join '、') + " 使用，请先更换或删除相关端口"); return }
     [void]$script:FastNodes.Remove($obj)
     $txtFastYaml.Text = ''
     Fill-ListView $lvFast $script:FastNodes
     Refresh-ComboBoxes
-    Save-State
-    Write-ConfigAuto '删除高速节点后'
+    if (-not (Save-Change '删除高速节点后' -Deletion)) { return }
     Log-Warn "已删除高速节点：$($obj.Name)"
 })
 # ---- 页签2: 代理链接转换器 ----
@@ -1078,12 +1222,12 @@ $btnProxyAdd = New-Btn $tabProxy '转换并加入列表' 12 184 160 'primary'
 $btnProxyDemo = New-Btn $tabProxy '填入示例' 182 184 100
 $btnProxyClear = New-Btn $tabProxy '清空输入' 292 184 100
 $lblProxyMsg = New-Lbl $tabProxy '就绪' 408 182 644 $false 36
-[void](New-Lbl $tabProxy '住宅 IP 列表（点一行，下面看这条的 YAML）：' 12 222 1040 $true)
+[void](New-Lbl $tabProxy '住宅 IP' 12 222 1040 $true)
 $lvRes = New-ListView $tabProxy 12 246 1040 118
 $btnResDel = New-Btn $tabProxy '删除选中' 12 372 110 'danger'
 $btnResCopy = New-Btn $tabProxy '复制这条 YAML' 132 372 140
 $btnResRename = New-Btn $tabProxy '重命名选中' 282 372 110
-[void](New-Lbl $tabProxy '选中住宅 IP 的 YAML 预览：' 402 376 300 $true)
+
 $txtResYaml = New-Txt $tabProxy 12 408 1040 148 $true
 $txtResYaml.ReadOnly = $true; $txtResYaml.Font = $script:FontMono
 $txtResYaml.Anchor = 'Top,Bottom,Left,Right'
@@ -1124,8 +1268,7 @@ $btnResRename.Add_Click({
     }
     Fill-ListView $lvRes $script:ResProxies
     Refresh-ComboBoxes
-    Save-State
-    Write-ConfigAuto '重命名住宅 IP 后'
+    if (-not (Save-Change '重命名住宅 IP 后')) { return }
     Log-Ok "住宅 IP 已重命名：$oldName -> $newName（组合引用已同步）"
 })
 $btnProxyClear.Add_Click({ $txtProxyIn.Text = ''; Log-Info '代理输入框已清空' })
@@ -1133,42 +1276,17 @@ $btnProxyDemo.Add_Click({
     $txtProxyIn.Text = "global.crp.apexae.top:25000:你的用户名:你的密码`r`nsocks5://user:pass@1.2.3.4:1080#示例住宅"
     Log-Info '已填入代理示例（假账号，只用来试转换）'
 })
-$btnProxyAdd.Add_Click({
-    $lines = Split-InputLinks $txtProxyIn.Text $false
-    if ($lines.Count -eq 0) { $lblProxyMsg.Text = '输入是空的'; Log-Warn '代理转换：输入为空'; return }
-    $bare = 'socks5'; if ($null -ne $cmbBareType.SelectedItem) { $bare = $cmbBareType.SelectedItem.ToString() }
-    $customName = $txtProxyCustomName.Text.Trim()
-    if ([string]::IsNullOrWhiteSpace($customName)) { Log-Info "代理转换开始：共 $($lines.Count) 条，裸格式按 $bare 转（用自动生成的名字）" }
-    else { Log-Info "代理转换开始：共 $($lines.Count) 条，裸格式按 $bare 转，自定义名称：$customName" }
-    $ok = 0; $idx = 0
-    foreach ($line in $lines) {
-        $idx++
-        try {
-            $obj = Parse-ProxyLink $line $bare
-            $parsedName = $obj.Name
-            $want = Get-CustomDesiredName $customName $lines.Count $idx $parsedName
-            $obj.Name = Ensure-UniqueNameAnywhere $want $null
-            if ($obj.Name -ne $parsedName) { $obj.Yaml = Rename-YamlName $obj.Yaml $obj.Name }
-            [void]$script:ResProxies.Add($obj); $ok++
-            Log-Ok "住宅IP + $($obj.Proto)  $($obj.Name)  $($obj.Addr)"
-        } catch { Log-Error "代理转换失败：$($_.Exception.Message)" }
-    }
-    Fill-ListView $lvRes $script:ResProxies
-    Refresh-ComboBoxes
-    Save-State
-    if ($ok -gt 0) { Write-ConfigAuto '新增住宅 IP 后'; $txtProxyCustomName.Text = '' }
-    $lblProxyMsg.Text = "本次新增 $ok 条，失败 $($lines.Count - $ok) 条（详情看底部日志）"
-    if ($ok -gt 0) { Log-Ok "代理转换完成：新增 $ok 条，住宅 IP 共 $($script:ResProxies.Count) 条" }
-})
+$btnProxyAdd.Add_Click({ Import-Links $false })
 $btnResDel.Add_Click({
     if ($lvRes.SelectedItems.Count -eq 0) { Log-Warn '删除住宅 IP：还没选中任何一行'; return }
     $obj = $lvRes.SelectedItems[0].Tag
+    $used = @($script:Combos | Where-Object { $_.ResName -eq $obj.Name } | ForEach-Object { $_.Port })
+    if ($used.Count) { Log-Warn ("该素材被端口 " + ($used -join '、') + " 使用，请先更换或删除相关端口"); return }
     [void]$script:ResProxies.Remove($obj)
     $txtResYaml.Text = ''
     Fill-ListView $lvRes $script:ResProxies
     Refresh-ComboBoxes
-    Save-State
-    Write-ConfigAuto '删除住宅 IP 后'
+    if (-not (Save-Change '删除住宅 IP 后' -Deletion)) { return }
     Log-Warn "已删除住宅 IP：$($obj.Name)"
 })
 # ---- 页签3: 组合与配置 ----
@@ -1183,26 +1301,26 @@ $cmbMode.DropDownStyle = 'DropDownList'
 $cmbMode.SelectedIndex = 0
 [void]$tabCombo.Controls.Add($cmbMode)
 [void](New-Lbl $tabCombo '单独模式只用一个代理开一个端口，不走链式组合' 472 10 580)
-[void](New-Lbl $tabCombo '第一步：选高速节点（入口）' 12 40 320 $true)
+[void](New-Lbl $tabCombo '高速节点（入口）' 12 40 320 $true)
 $cmbFast = New-Object System.Windows.Forms.ComboBox
 $cmbFast.Location = New-Object System.Drawing.Point(12, 66)
 $cmbFast.Size = New-Object System.Drawing.Size(330, 26)
 $cmbFast.DropDownStyle = 'DropDownList'
 [void]$tabCombo.Controls.Add($cmbFast)
-[void](New-Lbl $tabCombo '第二步：选住宅 IP（出口）' 362 40 330 $true)
+$labRes = New-Lbl $tabCombo '住宅 IP（出口）' 362 40 330 $true
 $cmbRes = New-Object System.Windows.Forms.ComboBox
 $cmbRes.Location = New-Object System.Drawing.Point(362, 66)
 $cmbRes.Size = New-Object System.Drawing.Size(330, 26)
 $cmbRes.DropDownStyle = 'DropDownList'
 [void]$tabCombo.Controls.Add($cmbRes)
-[void](New-Lbl $tabCombo '监听端口（自动排，可改）' 712 40 170 $true)
+$labPort = New-Lbl $tabCombo '监听端口' 712 40 120 $true
 $txtPort = New-Txt $tabCombo 712 66 110 26 $false
 $btnComboAdd = New-Btn $tabCombo '＋ 添加端口' 838 62 140 'primary'
 [void](New-Lbl $tabCombo '出口代理名（可选，自定义）：' 12 102 190 $true)
 $txtProxyCustom = New-Txt $tabCombo 202 100 430 26 $false
-[void](New-Lbl $tabCombo '不填自动生成（组合：住宅-via-高速；单独：源代理名）；和已有名字重了自动加 -2' 642 102 410 $false 26)
+
 $lblComboMsg = New-Lbl $tabCombo '组合要先转好节点和住宅 IP；单独模式只选其中一个就行。' 12 132 1040 $false 30
-[void](New-Lbl $tabCombo '端口列表（组合 / 单独都在这里，AliasMode 里填 127.0.0.1 + 对应端口；Ctrl/Shift 可多选删除）：' 12 164 1040 $true)
+[void](New-Lbl $tabCombo '监听端口 · Ctrl / Shift 多选' 12 164 1040 $true)
 $lvCombo = New-Object System.Windows.Forms.ListView
 $lvCombo.Location = New-Object System.Drawing.Point(12, 188)
 $lvCombo.Size = New-Object System.Drawing.Size(1040, 328)
@@ -1220,8 +1338,7 @@ $btnComboEdit = New-Btn $tabCombo '修改选中端口' 162 524 140 'primary'
 $btnComboEdit.Anchor = 'Bottom,Left'
 $btnComboRename = New-Btn $tabCombo '重命名出口代理名' 312 524 160
 $btnComboRename.Anchor = 'Bottom,Left'
-$lblComboNote = New-Lbl $tabCombo '选中一行可修改（也可双击）或重命名出口代理名；Ctrl/Shift 可多选，点「删除选中端口」或按 Delete 批量删除；config.yaml 改动后自动写回' 482 528 570
-$lblComboNote.Anchor = 'Bottom,Left'
+
 function Update-ModeUI() {
     $mi = 0; if ($null -ne $cmbMode.SelectedIndex) { $mi = $cmbMode.SelectedIndex }
     if ($mi -eq 1) { $cmbFast.Enabled = $true; $cmbRes.Enabled = $false; $btnComboAdd.Text = '＋ 添加单节点端口' }
@@ -1255,6 +1372,9 @@ function Fill-ComboList() {
         [void]$row.SubItems.Add($c.ProxyName)
         [void]$row.SubItems.Add([string]$fastText)
         [void]$row.SubItems.Add([string]$resText)
+        $result = $script:TestResults[$c.Listener]
+        if (-not $result) { $result = '未检测' }
+        [void]$row.SubItems.Add($result)
         $row.Tag = $c
         [void]$lvCombo.Items.Add($row)
     }
@@ -1308,15 +1428,8 @@ $btnComboAdd.Add_Click({
             $proxyName = Make-UniqueProxyName $customProxy $null ''
             if ($proxyName -ne $customProxy) { Log-Warn "出口代理名「$customProxy」已被占用，已自动改到 $proxyName" }
         } else {
-            $viaBase = "$resName-via-$fastName"
-            $via = $viaBase; $k = 2
-            while ($true) {
-                $dup = $false
-                foreach ($c in $script:Combos) { if ($c.ProxyName -eq $via) { $dup = $true; break } }
-                if (-not $dup) { break }
-                $via = "$viaBase-$k"; $k++
-            }
-            $proxyName = $via
+            $proxyName = Make-UniqueProxyName "$resName-via-$fastName" $null ''
+
         }
     }
     if ($kind -ne 'combo' -and $customProxy -ne '') {
@@ -1329,8 +1442,8 @@ $btnComboAdd.Add_Click({
         Listener = (Get-NextListenerName); Port = $port
     }
     [void]$script:Combos.Add($combo)
+    if (-not (Save-Change '添加端口')) { $lblComboMsg.Text = '添加未保存，详情见日志'; return }
     Fill-ComboList
-    Save-State
     $txtPort.Text = [string](Get-NextPort)
     $txtProxyCustom.Text = ''
     if ($kind -eq 'combo') {
@@ -1343,7 +1456,6 @@ $btnComboAdd.Add_Click({
         $lblComboMsg.Text = "已添加单住宅端口：127.0.0.1:$port → $resName（直连，不走高速节点）"
         Log-Ok "已添加单住宅端口：127.0.0.1:$port → $resName（仅住宅 IP 单独出口），出口代理名 $proxyName"
     }
-    Write-ConfigAuto '添加端口后'
 })
 $btnComboDel.Add_Click({
     if ($lvCombo.SelectedItems.Count -eq 0) { Log-Warn '删除端口：还没选中任何一行（可用 Ctrl/Shift 多选）'; return }
@@ -1356,9 +1468,8 @@ $btnComboDel.Add_Click({
         [void]$descs.Add("127.0.0.1:$($c.Port)（$($c.ProxyName)）")
     }
     Fill-ComboList
-    Save-State
     $txtPort.Text = [string](Get-NextPort)
-    Write-ConfigAuto '删除端口后'
+    if (-not (Save-Change '删除端口后' -Deletion)) { return }
     if ($targets.Count -eq 1) {
         $lblComboMsg.Text = "已删除端口：$($descs[0])"
         Log-Warn "已删除端口：$($descs[0])"
@@ -1388,9 +1499,8 @@ function Edit-SelectedCombo() {
     } elseif ($res.Kind -eq 'fast-solo') { $proxyName = $res.FastName } else { $proxyName = $res.ResName }
     $c.Kind = $res.Kind; $c.FastName = $res.FastName; $c.ResName = $res.ResName; $c.Port = $res.Port; $c.ProxyName = $proxyName
     Fill-ComboList
-    Save-State
     $txtPort.Text = [string](Get-NextPort)
-    Write-ConfigAuto '修改端口后'
+    if (-not (Save-Change '修改端口后')) { return }
     $lblComboMsg.Text = "已修改端口：127.0.0.1:$($c.Port) → $($c.ProxyName)"
     Log-Ok "已修改端口：$oldDesc -> 127.0.0.1:$($c.Port)（$($c.ProxyName)），监听器 $($c.Listener) 不变"
 }
@@ -1407,8 +1517,7 @@ function Rename-SelectedComboProxy() {
     if ($newName -ne $inputName) { Log-Warn "出口代理名「$inputName」已被占用，已自动改到 $newName" }
     $c.ProxyName = $newName
     Fill-ComboList
-    Save-State
-    Write-ConfigAuto '重命名出口代理名后'
+    if (-not (Save-Change '重命名出口代理名后')) { return }
     $lblComboMsg.Text = "已重命名出口代理名：$oldName → $newName（端口 $($c.Port)）"
     Log-Ok "出口代理名已重命名：$oldName -> $newName（端口 127.0.0.1:$($c.Port)，监听器 $($c.Listener)）；config.yaml 里 proxies 条目名、listeners 的 proxy 和 proxy-groups 已同步更新"
 }
@@ -1422,14 +1531,14 @@ $txtRunExe.Text = Join-Path $script:BaseDir 'mihomo.exe'
 $txtRunExe.Anchor = 'Top,Left,Right'
 $btnExePick = New-Btn $tabRun '选择...' 852 34 110
 $btnExePick.Anchor = 'Top,Right'
-[void](New-Lbl $tabRun '配置文件：同文件夹 config.yaml（打开工具时自动读取，改动后自动写回，这里直接用它检查 / 启动，不用选文件）' 12 72 1040 $true)
+$lblCfgPath = New-Lbl $tabRun '当前配置' 12 72 940 $true
 $btnCheck = New-Btn $tabRun '检查配置 (-t)' 12 102 150
 $btnStart = New-Btn $tabRun '▶ 启动 Mihomo' 172 102 150 'primary'
-$btnStop = New-Btn $tabRun '■ 停止 Mihomo' 332 102 150 'danger'
-$btnTest = New-Btn $tabRun '测试选中端口出口' 492 102 180
-$btnBat = New-Btn $tabRun '生成隐藏启动入口' 682 102 180
+$btnStop = New-Btn $tabRun '■ 停止 Mihomo' 172 102 150 'danger'
+$btnApply = New-Btn $tabRun '重启并应用' 332 102 150 'primary'
+$btnStop.Visible = $false; $btnApply.Visible = $false
 $lblRunStatus = New-Lbl $tabRun '状态：未启动' 12 142 1040 $true 24
-[void](New-Lbl $tabRun 'Mihomo 输出（启动后点「刷新输出」看 mihomo-run.log；测试出口前先在第 3 页端口列表里选中一行，测试会卡几秒属正常）：' 12 172 1040 $true 30)
+[void](New-Lbl $tabRun '内核输出' 12 176 300 $true)
 $txtLog = New-Txt $tabRun 12 204 1040 312 $true
 $txtLog.ReadOnly = $true; $txtLog.Font = $script:FontMono
 $txtLog.WordWrap = $false; $txtLog.ScrollBars = 'Both'
@@ -1455,21 +1564,11 @@ function Pick-File($txtBox, [string]$filter) {
 }
 $btnExePick.Add_Click({ Pick-File $txtRunExe 'mihomo.exe|mihomo.exe|所有文件|*.*' })
 $btnCheck.Add_Click({
-    if (-not (Test-Path -LiteralPath $txtRunExe.Text)) { Log-Error '检查配置失败：找不到 mihomo.exe，先确认路径'; return }
-    if (-not (Test-Path -LiteralPath $script:ConfigFile)) { Log-Error '检查配置失败：找不到同文件夹的 config.yaml，先在前 3 页转好节点并添加至少一个端口，它会自动生成'; return }
-    Log-Info "正在检查配置：$($script:ConfigFile)"
-    try {
-        $oldEAP = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        $out = & $txtRunExe.Text -t -f $script:ConfigFile 2>&1 | Out-String
-        $ErrorActionPreference = $oldEAP
-        $txtLog.Text = $out.Trim()
-        if ($out -match 'fatal|error') { Log-Error '配置检查发现报错，详情看上方 Mihomo 输出框' }
-        else { Log-Ok '配置检查通过（输出里没有 fatal/error）' }
-    } catch { Log-Error "检查失败：$($_.Exception.Message)" }
+    try { $txtLog.Text = Test-ConfigFile $script:ConfigFile; Log-Ok '配置检查通过' }
+    catch { $txtLog.Text = $_.Exception.Message; Log-Error $txtLog.Text }
 })
 # Mihomo 只在这里被手动点击时才启动, 工具启动时不自动拉起 Mihomo
-$btnStart.Add_Click({
+function Start-ManagedMihomo {
     if ($script:MihomoProc -ne $null -and -not $script:MihomoProc.HasExited) { Log-Warn 'Mihomo 已经在跑了，不重复启动'; return }
     if (-not (Test-Path -LiteralPath $txtRunExe.Text)) { Log-Error '启动失败：找不到 mihomo.exe，先确认路径'; return }
     if (-not (Test-Path -LiteralPath $script:ConfigFile)) { Log-Error '启动失败：找不到同文件夹的 config.yaml，先在前 3 页转好节点并添加至少一个端口，它会自动生成'; return }
@@ -1478,92 +1577,68 @@ $btnStart.Add_Click({
         Remove-Item -LiteralPath ($script:RunLog + '.err') -Force -ErrorAction SilentlyContinue
     } catch {}
     try {
-        $script:MihomoProc = Start-Process -FilePath $txtRunExe.Text -ArgumentList ('-f "' + $script:ConfigFile + '"') -WorkingDirectory $script:BaseDir -WindowStyle Hidden -PassThru -RedirectStandardOutput $script:RunLog -RedirectStandardError ($script:RunLog + '.err')
+        $active = @([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | ForEach-Object { $_.Port })
+        $blocked = @($script:Combos | Where-Object { $active -contains [int]$_.Port } | ForEach-Object { $_.Port })
+        if ($blocked.Count) { Log-Error ("监听端口已被占用：" + ($blocked -join '、')); return }
+        $script:MihomoProc = Start-Process -FilePath $txtRunExe.Text -ArgumentList ('-d "' + $script:BaseDir + '" -f "' + $script:ConfigFile + '"') -WorkingDirectory $script:BaseDir -WindowStyle Hidden -PassThru -RedirectStandardOutput $script:RunLog -RedirectStandardError ($script:RunLog + '.err')
         $script:ExitLogged = $false
-        $lblRunStatus.Text = "状态：运行中（PID $($script:MihomoProc.Id)）"
-        $lblHeadStatus.Text = "● Mihomo 运行中（PID $($script:MihomoProc.Id)）"
-        $lblHeadStatus.ForeColor = [System.Drawing.Color]::FromArgb(110, 231, 183)
+        $script:RunningDigest = Get-FileDigest $script:ConfigFile
+        $script:RunningConfig = $script:ConfigFile
+        $owner = @{ pid=$script:MihomoProc.Id; started=$script:MihomoProc.StartTime.ToUniversalTime().Ticks.ToString()
+            exe=$script:MihomoProc.Path; config=$script:ConfigFile; digest=$script:RunningDigest }
+        try { Write-AtomicText $script:OwnerFile ($owner | ConvertTo-Json) } catch { Log-Warn '进程信息暂时无法保存，重开窗口后需要手动核对' }
         Log-Ok "Mihomo 已启动，PID $($script:MihomoProc.Id)，配置：$($script:ConfigFile)"
     } catch { Log-Error "启动失败：$($_.Exception.Message)" }
-})
-$btnStop.Add_Click({
-    if ($script:MihomoProc -ne $null -and -not $script:MihomoProc.HasExited) {
-        Stop-Process -Id $script:MihomoProc.Id -Force
-        Log-Warn 'Mihomo 已停止'
-    } else { Log-Warn 'Mihomo 没在跑，无需停止' }
-    $lblRunStatus.Text = '状态：未启动'
-    $lblHeadStatus.Text = '● Mihomo 未启动'
-    $lblHeadStatus.ForeColor = [System.Drawing.Color]::FromArgb(252, 211, 77)
-    Show-RunLog
-})
-$btnTest.Add_Click({
-    if ($lvCombo.SelectedItems.Count -eq 0) { Log-Warn '测试出口：先到第 3 页端口列表里选中一行，再回来测试'; return }
-    $c = $lvCombo.SelectedItems[0].Tag
-    Log-Info "正在测 127.0.0.1:$($c.Port) 的出口（$($c.ProxyName)，最长等 15 秒）..."
-    $form.Cursor = 'WaitCursor'
+}
+function Stop-ManagedMihomo {
+    $proc = $script:MihomoProc
+    if (-not $proc -or $proc.HasExited) { return $false }
     try {
-        $oldEAP = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        $out = & curl.exe -s -m 15 -x "socks5h://127.0.0.1:$($c.Port)" 'https://ipinfo.io/json' 2>&1 | Out-String
-        $ErrorActionPreference = $oldEAP
-        if ([string]::IsNullOrWhiteSpace($out)) { Log-Error "端口 $($c.Port) 没测到结果：Mihomo 没启动，或这条链不通" }
-        else {
-            $txtLog.Text = $out.Trim()
-            $ipLine = ''
-            try { $ipLine = ($out | ConvertFrom-Json).ip } catch {}
-            if ($ipLine) { Log-Ok "端口 $($c.Port) 出口 IP：$ipLine（完整结果看上方输出框）" }
-            else { Log-Ok "端口 $($c.Port) 测试有返回，完整结果看上方输出框" }
-        }
-    } catch { Log-Error "测试失败：$($_.Exception.Message)" }
-    finally { $form.Cursor = 'Default' }
-})
-$btnBat.Add_Click({
-    $psName = Split-Path -Leaf $PSCommandPath
-    $vbsPath = Join-Path $script:BaseDir 'Mihomo-Tool.vbs'
-    $batPath = Join-Path $script:BaseDir 'Mihomo-Tool.bat'
-    # 备用入口: 本 ps1 直接启动已是无头模式, 一般不用 vbs; 留着它只是多一个备用双击入口
-    # VBS 原理: wscript 以窗口样式 0 (隐藏) 拉起 PowerShell, 同样没有 cmd 黑窗
-    $vbsLines = @(
-        'Set sh = CreateObject("WScript.Shell")'
-        'Set fso = CreateObject("Scripting.FileSystemObject")'
-        'sh.CurrentDirectory = fso.GetParentFolderName(WScript.ScriptFullName)'
-        ('cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File " & Chr(34) & sh.CurrentDirectory & "\' + $psName + '" & Chr(34)')
-        'sh.Run cmd, 0, False'
-    )
-    [System.IO.File]::WriteAllText($vbsPath, ($vbsLines -join "`r`n") + "`r`n", [System.Text.Encoding]::ASCII)
-    Log-Ok "已生成备用隐藏启动器：$vbsPath —— 双击 vbs 也可打开；直接启动 ps1 本身已是无头模式，不用 vbs 也没有黑窗"
-    # bat 只作备用: 它转手调 vbs, 自己会闪一下就关; 日常用 vbs 或 lnk, 不要用 bat
-    $bat = "@echo off`r`ncd /d %~dp0`r`nwscript.exe `"%~dp0Mihomo-Tool.vbs`"`r`n"
-    [System.IO.File]::WriteAllText($batPath, $bat, [System.Text.Encoding]::ASCII)
-    Log-Info "已同步更新备用 $batPath（双击 bat 仍会闪一下，要完全无黑窗请用 vbs）"
-    # 再建一个快捷方式: 目标是 wscript + vbs, 双击同样无黑窗, 图标更好认
-    try {
-        $lnkPath = Join-Path $script:BaseDir 'Mihomo-Tool.lnk'
-        $ws = New-Object -ComObject WScript.Shell
-        $lnk = $ws.CreateShortcut($lnkPath)
-        $lnk.TargetPath = 'wscript.exe'
-        $lnk.Arguments = '"' + $vbsPath + '"'
-        $lnk.WorkingDirectory = $script:BaseDir
-        $lnk.Description = 'Mihomo 住宅组合工具 (隐藏启动, 无 cmd 窗口)'
-        $lnk.Save()
-        Log-Ok "已生成快捷方式：$lnkPath —— 也可以双击它打开，同样没有 cmd 窗口"
-    } catch { Log-Warn "快捷方式生成失败（不影响用 vbs）：$($_.Exception.Message)" }
+        $proc.Kill()
+        if (-not $proc.WaitForExit(3000)) { Log-Warn '内核仍在退出，请稍后查看状态'; return $false }
+        $proc.Dispose(); $script:MihomoProc = $null
+        Log-Info 'Mihomo 已停止'
+        Show-RunLog
+        return $true
+    } catch { Log-Error "停止失败：$($_.Exception.Message)"; return $false }
+}
+function Update-RunActions {
+    $running = $script:MihomoProc -and -not $script:MihomoProc.HasExited
+    $pending = $running -and ($script:RunningDigest -ne $script:ConfigDigest -or $script:RunningConfig -ne $script:ConfigFile)
+    $btnStart.Visible = -not $running
+    $btnStop.Visible = $running
+    $btnApply.Visible = $pending
+    if ($running) {
+        $state = if ($pending) { '已保存，待应用' } else { '配置已应用' }
+        $lblRunStatus.Text = "运行中 · $state · PID $($script:MihomoProc.Id)"
+        $lblHeadStatus.Text = "● Mihomo 运行中（PID $($script:MihomoProc.Id)）"
+        $lblHeadStatus.ForeColor = [Drawing.Color]::FromArgb(110,231,183)
+    } elseif ($script:MihomoProc) {
+        $lblRunStatus.Text = "状态：已退出（代码 $($script:MihomoProc.ExitCode)）"
+        $lblHeadStatus.Text = '● Mihomo 已退出'
+        $lblHeadStatus.ForeColor = [Drawing.Color]::FromArgb(252,165,165)
+    } else {
+        $lblRunStatus.Text = '状态：未启动'
+        $lblHeadStatus.Text = '● Mihomo 未启动'
+        $lblHeadStatus.ForeColor = [Drawing.Color]::FromArgb(252,211,77)
+    }
+}
+$btnStart.Add_Click({ Start-ManagedMihomo; Update-RunActions })
+$btnStop.Add_Click({ [void](Stop-ManagedMihomo); Update-RunActions })
+$btnApply.Add_Click({
+    if (-not $script:MihomoProc -or $script:MihomoProc.HasExited) { Update-RunActions; return }
+    if ($script:RunningDigest -eq $script:ConfigDigest -and $script:RunningConfig -eq $script:ConfigFile) { Update-RunActions; return }
+    try { [void](Test-ConfigFile $script:ConfigFile) } catch { Log-Error $_.Exception.Message; return }
+    if (Stop-ManagedMihomo) { Start-ManagedMihomo }
+    Update-RunActions
 })
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 1500
 $timer.Add_Tick({
-    if ($script:MihomoProc -ne $null) {
-        if ($script:MihomoProc.HasExited) {
-            $lblRunStatus.Text = "状态：已退出（代码 $($script:MihomoProc.ExitCode)）"
-            $lblHeadStatus.Text = '● Mihomo 已退出'
-            $lblHeadStatus.ForeColor = [System.Drawing.Color]::FromArgb(252, 165, 165)
-            if (-not $script:ExitLogged) {
-                $script:ExitLogged = $true
-                Log-Warn "Mihomo 进程已退出（代码 $($script:MihomoProc.ExitCode)），输出看第 4 页「刷新输出」"
-            }
-        } else {
-            $lblRunStatus.Text = "状态：运行中（PID $($script:MihomoProc.Id)）"
-        }
+    Update-RunActions
+    if ($script:MihomoProc -and $script:MihomoProc.HasExited -and -not $script:ExitLogged) {
+        $script:ExitLogged = $true
+        Log-Warn "Mihomo 已退出（代码 $($script:MihomoProc.ExitCode)），可在运行管理中刷新输出。"
     }
 })
 $timer.Start()
@@ -1572,8 +1647,7 @@ $form.Add_FormClosing({
         $r = [System.Windows.Forms.MessageBox]::Show('Mihomo 还在跑，关窗口时要一起停掉吗？', '提示', 'YesNo')
         if ($r -eq 'Yes') { try { Stop-Process -Id $script:MihomoProc.Id -Force; Log-Warn '关窗口时已一并停止 Mihomo' } catch {} }
     }
-    Log-Info '工具关闭，数据已保存'
-    Save-State
+    Log-Info '关闭工具'
 })
 # ---------------- 启动时默认读取同文件夹 config.yaml ----------------
 function Load-ConfigYamlOnStart() {
@@ -1632,32 +1706,320 @@ function Load-ConfigYamlOnStart() {
         $port = $li.Port
         $conflict = $false; foreach ($c in $script:Combos) { if ([int]$c.Port -eq $port) { $conflict = $true; break } }
         if ($conflict) { $newPort = Get-NextPort; Log-Warn "读取 config.yaml：监听器 $($li.Name) 的端口 $port 与前面重复，已自动改到 $newPort"; $port = $newPort }
-        $combo = [PSCustomObject]@{ Kind = $kind; FastName = $fastName; ResName = $resName; ProxyName = $proxyName; Listener = (Get-NextListenerName); Port = $port }
+        $combo = [PSCustomObject]@{ Kind = $kind; FastName = $fastName; ResName = $resName; ProxyName = $proxyName; Listener = $li.Name; Port = $port }
         [void]$script:Combos.Add($combo); $addPorts++
     }
     [void](Repair-ComboPorts '读取 config.yaml 时')
     Fill-ListView $lvFast $script:FastNodes
     Fill-ListView $lvRes $script:ResProxies
     Refresh-ComboBoxes
-    Save-State
     Log-Ok "已自动读取同文件夹 config.yaml：高速节点 $addFast 条、住宅 IP $addRes 条、端口 $addPorts 条（跳过 $skipPorts 条）"
     return $true
 }
-# ---------------- 初始化并显示 ----------------
+function Show-BatchDialog([bool]$replace) {
+    $targets = @($lvCombo.SelectedItems | ForEach-Object { $_.Tag })
+    if ($replace -and ($targets.Count -eq 0 -or @($targets | Where-Object Kind -ne 'combo').Count)) {
+        Log-Warn '请选择一个或多个组合端口再更换入口'; return
+    }
+    if ($script:FastNodes.Count -eq 0 -or $script:ResProxies.Count -eq 0) { Log-Warn '请先导入高速节点和住宅 IP'; return }
+    $dlg = New-Object Windows.Forms.Form
+    try {
+        $dlg.Font = $script:FontNormal; $dlg.StartPosition = 'CenterParent'; $dlg.FormBorderStyle = 'FixedDialog'
+        $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
+        $dlg.Text = if ($replace) { '批量更换入口' } else { '批量创建组合端口' }
+        $height = if ($replace) { 155 } else { 350 }
+        $dlg.ClientSize = New-Object Drawing.Size(455,$height)
+        [void](New-Lbl $dlg '高速节点（入口）' 16 12 420 $true)
+        $fast = New-Object Windows.Forms.ComboBox
+        $fast.SetBounds(16,37,423,26); $fast.DropDownStyle = 'DropDownList'
+        foreach ($n in $script:FastNodes) { [void]$fast.Items.Add($n.Name) }
+        $fast.SelectedIndex = 0; $dlg.Controls.Add($fast)
+        if ($cmbFast.SelectedIndex -ge 0) { $fast.SelectedIndex = $cmbFast.SelectedIndex }
+        if ($replace) { [void](New-Lbl $dlg "将更换 $($targets.Count) 个组合的入口，保留监听端口和出口代理名。" 16 75 425) }
+        else {
+            [void](New-Lbl $dlg '住宅 IP（每个选项创建一个端口）' 16 75 425)
+            $resList = New-Object Windows.Forms.CheckedListBox
+            $resList.SetBounds(16,100,423,190); $resList.CheckOnClick = $true
+            foreach ($r in $script:ResProxies) { [void]$resList.Items.Add($r.Name) }
+            $dlg.Controls.Add($resList)
+        }
+        $ok = New-Btn $dlg '确定' 238 ($height-43) 96 'primary'
+        $ok.DialogResult = 'OK'; $dlg.AcceptButton = $ok
+        $cancel = New-Btn $dlg '取消' 343 ($height-43) 96
+        $cancel.DialogResult = 'Cancel'; $dlg.CancelButton = $cancel
+        if ($dlg.ShowDialog($form) -ne 'OK') { return }
+        $entry = [string]$fast.SelectedItem
+        if ($replace) {
+            foreach ($c in $targets) { $c.FastName = $entry }
+            [void](Save-Change "已更换 $($targets.Count) 个组合入口")
+        } else {
+            if ($resList.CheckedItems.Count -eq 0) { Log-Warn '没有选择住宅 IP'; return }
+            foreach ($res in $resList.CheckedItems) {
+                $port = Get-NextPort
+                if ($port -gt 65535) { Set-LibraryJson $script:CommittedLibrary; Log-Warn '可用端口不足'; return }
+                $c = [pscustomobject]@{ Kind='combo'; FastName=$entry; ResName=[string]$res; Port=$port
+                    Listener=(Get-NextListenerName); ProxyName=(Make-UniqueProxyName "$res-via-$entry" $null '') }
+                [void]$script:Combos.Add($c)
+            }
+            [void](Save-Change "已创建 $($resList.CheckedItems.Count) 个组合端口")
+        }
+    } finally { $dlg.Dispose() }
+}
+function Start-ExitTests {
+    if ($script:MihomoProc -and -not $script:MihomoProc.HasExited -and
+        ($script:RunningConfig -ne $script:ConfigFile -or $script:RunningDigest -ne $script:ConfigDigest)) {
+        Log-Warn '请先在运行管理中应用修改，再检测这批端口'; return
+    }
+    if ($script:Jobs.Count -or $script:Queue.Count) { Log-Warn '上一批测试仍在进行'; return }
+    if (-not (Get-Command curl.exe -ErrorAction SilentlyContinue)) { Log-Error '系统找不到 curl.exe'; return }
+    if ($lvCombo.SelectedItems.Count -eq 0) { Log-Warn '请先选择要测试的端口'; return }
+    foreach ($row in $lvCombo.SelectedItems) { $script:Queue.Enqueue($row.Tag); $row.SubItems[5].Text = '等待测试' }
+    Log-Info "已排队测试 $($script:Queue.Count) 个端口"
+    $probeTimer.Start()
+}
+function Set-ProbeResult($combo, [string]$message) {
+    if (-not $script:Combos.Contains($combo)) { return }
+    $script:TestResults[$combo.Listener] = $message
+    foreach ($row in $lvCombo.Items) { if ([object]::ReferenceEquals($row.Tag,$combo)) { $row.SubItems[5].Text = $message; break } }
+}
+function Update-ExitTests {
+    foreach ($task in @($script:Jobs.ToArray())) {
+        if (-not $task.Process.HasExited) { continue }
+        try {
+            $code = $task.Process.ExitCode
+            $raw = $task.Output.Result
+            if ($code -eq 28) { $result = '请求超时' }
+            elseif ($code -eq 7) { $result = '本地端口连接失败' }
+            elseif ($code -eq 22) { $result = '检测服务 HTTP 错误' }
+            elseif ($code -ne 0) { $result = "连接失败 ($code)" }
+            else {
+                $validIp = $null; $address = ''
+                try { $address = [string](ConvertFrom-Json $raw -ErrorAction Stop).ip } catch {}
+                if ([Net.IPAddress]::TryParse($address,[ref]$validIp)) { $result = "$address · $($task.Watch.ElapsedMilliseconds) ms" }
+                else { $result = '检测服务返回无效 IP' }
+            }
+            Set-ProbeResult $task.Combo ("$result · " + (Get-Date -Format 'HH:mm:ss'))
+        } finally { $task.Process.Dispose(); [void]$script:Jobs.Remove($task) }
+    }
+    while ($script:Queue.Count -and $script:Jobs.Count -lt 3) {
+        $combo = $script:Queue.Dequeue()
+        if (-not $script:Combos.Contains($combo)) { continue }
+        $info = New-Object Diagnostics.ProcessStartInfo
+        $info.FileName = 'curl.exe'; $info.UseShellExecute = $false; $info.CreateNoWindow = $true
+        $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true
+        $info.Arguments = '-q -fsS --noproxy "" --max-time 15 --proxy socks5h://127.0.0.1:' + [int]$combo.Port + ' https://ipinfo.io/json'
+        try {
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            $proc = [Diagnostics.Process]::Start($info)
+            [void]$script:Jobs.Add([pscustomobject]@{ Process=$proc; Output=$proc.StandardOutput.ReadToEndAsync()
+                Error=$proc.StandardError.ReadToEndAsync(); Combo=$combo; Watch=$watch })
+            Set-ProbeResult $combo '检测中…'
+        } catch { Set-ProbeResult $combo '无法启动检测' }
+    }
+    if (-not $script:Jobs.Count -and -not $script:Queue.Count) { $probeTimer.Stop(); Log-Info '出口检测完成' }
+}
+function Stop-ExitTests {
+    $probeTimer.Stop(); $script:Queue.Clear()
+    foreach ($task in $script:Jobs) {
+        try { if (-not $task.Process.HasExited) { $task.Process.Kill() } } catch {}
+        $task.Process.Dispose()
+    }
+    $script:Jobs.Clear()
+}
+function Restore-PreviousChange {
+    if (-not [IO.File]::Exists($script:UndoFile)) { Log-Warn '尚无可撤销的修改'; return }
+    try {
+        $undo = [IO.File]::ReadAllText($script:UndoFile) | ConvertFrom-Json
+        if ($undo.target -ne $script:ConfigFile -or $undo.after -ne $script:DataDigest -or $undo.afterConfig -ne $script:ConfigDigest) { throw '快照和当前文件版本不一致' }
+        Set-LibraryJson $undo.library
+        if ($undo.existed) { [void](Save-Change '撤销修改' $undo.config -Restore) }
+        else { [void](Save-Change '撤销修改' '' -Restore -RemoveConfig) }
+    } catch { Log-Error "撤销失败：$($_.Exception.Message)" }
+}
+
+function Import-Links([bool]$nodeMode) {
+    if ($nodeMode) { $inputBox=$txtNodeIn; $custom=$txtNodeCustomName; $status=$lblNodeMsg; $list=$script:FastNodes }
+    else { $inputBox=$txtProxyIn; $custom=$txtProxyCustomName; $status=$lblProxyMsg; $list=$script:ResProxies }
+    $lines = @(Split-InputLinks $inputBox.Text $nodeMode)
+    if (-not $lines.Count) { $status.Text = '请先粘贴链接'; return }
+    $seen = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    foreach ($item in $list) { [void]$seen.Add((Rename-YamlName $item.Yaml '_')) }
+    $newItems = @(); $retry = @(); $notes = @(); $duplicates=0
+    for ($i=0; $i -lt $lines.Count; $i++) {
+        try {
+            $item = if ($nodeMode) { Parse-NodeLink $lines[$i] } else { Parse-ProxyLink $lines[$i] ([string]$cmbBareType.SelectedItem) }
+            if (-not $seen.Add((Rename-YamlName $item.Yaml '_'))) { $duplicates++; $notes += "第 $($i+1) 条 · 已有相同配置"; continue }
+            $name = Get-CustomDesiredName $custom.Text.Trim() $lines.Count ($i+1) $item.Name
+            $newItems += [pscustomobject]@{ Item=$item; Name=$name }
+            $notes += "第 $($i+1) 条 · 新增 $name"
+        } catch { $retry += $lines[$i]; $notes += "第 $($i+1) 条 · 解析失败，请检查链接格式" }
+    }
+    $summary = "新增 $($newItems.Count) 条，重复 $duplicates 条，失败 $($retry.Count) 条"
+    if ($lines.Count -gt 1) {
+        $dlg = New-Object Windows.Forms.Form
+        try {
+            $dlg.Text = '导入预览'; $dlg.StartPosition = 'CenterParent'; $dlg.Font = $script:FontNormal
+            $dlg.ClientSize = New-Object Drawing.Size(490,310); $dlg.FormBorderStyle = 'FixedDialog'; $dlg.MaximizeBox = $false
+            [void](New-Lbl $dlg $summary 12 10 466 $true)
+            $detail = New-Txt $dlg 12 40 466 212 $true; $detail.ReadOnly = $true; $detail.Lines = [string[]]$notes
+            $ok = New-Btn $dlg '确认导入' 263 263 100 'primary'; $ok.DialogResult = 'OK'; $dlg.AcceptButton = $ok
+            $cancel = New-Btn $dlg '取消' 374 263 100; $cancel.DialogResult = 'Cancel'; $dlg.CancelButton = $cancel
+            if ($dlg.ShowDialog($form) -ne 'OK') { return }
+        } finally { $dlg.Dispose() }
+    }
+    foreach ($entry in $newItems) {
+        $item = $entry.Item
+        $newName = Ensure-UniqueNameAnywhere $entry.Name $null
+        $item.Yaml = Rename-YamlName $item.Yaml $newName; $item.Name = $newName
+        [void]$list.Add($item)
+    }
+    if ($newItems.Count -and -not (Save-Change '导入素材')) { $status.Text = '保存失败，详情见日志'; return }
+    $inputBox.Text = $retry -join "`r`n"
+    if (-not $retry.Count) { $custom.Clear() }
+    $status.Text = $summary
+    if ($retry.Count) { Log-Warn "$summary，输入框已保留失败项" } else { Log-Info $summary }
+}
+
+$script:TestResults = @{}
+$script:Queue = New-Object Collections.Queue
+$script:Jobs = New-Object Collections.ArrayList
+$probeTimer = New-Object Windows.Forms.Timer
+$probeTimer.Interval = 200
+$probeTimer.Add_Tick({ Update-ExitTests })
+$script:ShowLogs = $false
+$footer = New-Object Windows.Forms.Panel
+$footer.Height = 36; $footer.Dock = 'Bottom'; $form.Controls.Add($footer)
+$lblLatest = New-Lbl $footer '就绪' 12 7 720
+$lblLatest.AutoEllipsis = $true
+$undoDelete = New-Object Windows.Forms.LinkLabel
+$undoDelete.Text = '撤销删除'; $undoDelete.TextAlign = 'MiddleCenter'
+$undoDelete.SetBounds(0,2,76,30); $undoDelete.Visible = $false
+$footer.Controls.Add($undoDelete)
+$undoDelete.Add_LinkClicked({ Restore-PreviousChange })
+$btnLogToggle = New-Btn $footer '展开日志' 0 2 96
+$btnLogToggle.Add_Click({ $script:ShowLogs = -not $script:ShowLogs; Resize-Workspace })
+$tabs.Anchor = 'Top,Left'; $logGroup.Anchor = 'Top,Left'
+function Resize-Workspace {
+    $w = $form.ClientSize.Width; $h = $form.ClientSize.Height
+    $btnLogToggle.Left = $w - 108; $undoDelete.Left = $w - 190
+    $lblLatest.Width = [Math]::Max(20,$w-205)
+    $logGroup.Visible = $script:ShowLogs
+    $logHeight = 0
+    if ($script:ShowLogs) {
+        $logHeight = [Math]::Min(165,[Math]::Max(78,$h-505)); $btnLogToggle.Text = '收起日志'
+        $logGroup.SetBounds(10,$h-36-$logHeight,$w-20,$logHeight)
+        $rtbLog.SetBounds(10,21,$w-40,$logHeight-61)
+        $buttons = @($btnLogCopy,$btnLogClear,$btnLogOpen,$btnLogDir)
+        for ($i=0;$i -lt 4;$i++) { $buttons[$i].SetBounds(10+138*$i,$logHeight-35,132,28) }
+    } else { $btnLogToggle.Text = '展开日志' }
+    $tabs.SetBounds(10,60,$w-20,[Math]::Max(100,$h-101-$logHeight))
+}
+function Resize-ImportPage($page,$list,$preview,$copy,$rename,$delete,$toggle) {
+    $w = $page.ClientSize.Width; $h = $page.ClientSize.Height
+    if ($w -lt 300) { return }
+    $size = if ($toggle.Checked) { [Math]::Max(0,[Math]::Min(155,[int](($h-$list.Top-85)*0.6))) } else { 0 }
+    $y = [Math]::Max($list.Top+24,$h-46-$size)
+    if ($page -eq $tabNode) { $txtNodeIn.Width=$w-24; $txtNodeCustomName.Width=$w-174 }
+    else { $txtProxyIn.Width=$w-24; $txtProxyCustomName.Width=$w-174 }
+    $list.SetBounds(12,$list.Top,[Math]::Max(150,$w-24),$y-$list.Top-8)
+    $rename.SetBounds(12,$y,100,30); $copy.SetBounds(122,$y,120,30)
+    $delete.SetBounds(252,$y,98,30); $toggle.SetBounds(365,$y,130,30)
+    $preview.Visible = $toggle.Checked
+    if ($toggle.Checked) { $preview.SetBounds(12,$y+36,$w-24,[Math]::Max(10,$size-2)) }
+    $area = [Math]::Max(100,$list.ClientSize.Width-24)
+    $list.Columns[0].Width = 82; $list.Columns[1].Width = [int](($area-82)*0.53)
+    $list.Columns[2].Width = [Math]::Max(45,$area-$list.Columns[1].Width-82)
+    $selected = $list.SelectedItems.Count -eq 1
+    foreach ($b in @($copy,$rename,$delete)) { $b.Enabled = $selected }
+}
+function Resize-Node { Resize-ImportPage $tabNode $lvFast $txtFastYaml $btnFastCopy $btnFastRename $btnFastDel $showNode }
+function Resize-Proxy { Resize-ImportPage $tabProxy $lvRes $txtResYaml $btnResCopy $btnResRename $btnResDel $showProxy }
+$showNode = New-Object Windows.Forms.CheckBox; $showNode.Text = '显示 YAML 详情'; $tabNode.Controls.Add($showNode)
+$showProxy = New-Object Windows.Forms.CheckBox; $showProxy.Text = '显示 YAML 详情'; $tabProxy.Controls.Add($showProxy)
+foreach ($ctl in @($lvFast,$lvRes,$txtFastYaml,$txtResYaml,$lvCombo,$btnComboEdit,$btnComboDel,$btnComboRename)) { $ctl.Anchor = 'Top,Left' }
+$showNode.Add_CheckedChanged({ Resize-Node }); $showProxy.Add_CheckedChanged({ Resize-Proxy })
+$tabNode.Add_SizeChanged({ Resize-Node }); $tabProxy.Add_SizeChanged({ Resize-Proxy })
+$lvFast.Add_SelectedIndexChanged({ Resize-Node; if (-not $lvFast.SelectedItems.Count) { $txtFastYaml.Clear() } })
+$lvRes.Add_SelectedIndexChanged({ Resize-Proxy; if (-not $lvRes.SelectedItems.Count) { $txtResYaml.Clear() } })
+$btnBatch = New-Btn $tabCombo '批量创建…' 0 0 110
+$btnSwitch = New-Btn $tabCombo '换入口…' 0 0 105
+$btnProbe = New-Btn $tabCombo '测试出口' 0 0 105
+$btnAddress = New-Btn $tabCombo '复制地址' 0 0 100
+$btnBatch.Add_Click({ Show-BatchDialog $false }); $btnSwitch.Add_Click({ Show-BatchDialog $true })
+$btnProbe.Add_Click({ Start-ExitTests })
+$btnAddress.Add_Click({
+    $lines = @($lvCombo.SelectedItems | ForEach-Object { "127.0.0.1:$($_.Tag.Port)" })
+    if ($lines.Count) { [Windows.Forms.Clipboard]::SetText(($lines -join "`r`n")); Log-Ok "已复制 $($lines.Count) 个地址" }
+})
+$btnComboEdit.Text = '修改'; $btnComboRename.Text = '改出口名'; $btnComboDel.Text = '删除'
+$btnFastRename.Text = '重命名'; $btnResRename.Text = '重命名'
+$btnFastCopy.Text = '复制 YAML'; $btnResCopy.Text = '复制 YAML'
+$lvCombo.HideSelection = $false
+[void]$lvCombo.Columns.Add('出口检测',235)
+function Update-PortActions {
+    $count = $lvCombo.SelectedItems.Count
+    $btnComboEdit.Enabled = $count -eq 1; $btnComboRename.Enabled = $count -eq 1
+    foreach ($b in @($btnAddress,$btnProbe,$btnComboDel)) { $b.Enabled = $count -gt 0 }
+    $btnSwitch.Enabled = $count -gt 0 -and @($lvCombo.SelectedItems | Where-Object { $_.Tag.Kind -ne 'combo' }).Count -eq 0
+    $btnComboDel.Text = if ($count -gt 1) { "删除 ($count)" } else { '删除' }
+}
+function Resize-PortPage {
+    $w = $tabCombo.ClientSize.Width; $h = $tabCombo.ClientSize.Height
+    if ($w -lt 300) { return }
+    $col = [int](($w-190)/2)
+    $cmbFast.SetBounds(12,66,$col,26); $cmbRes.SetBounds(24+$col,66,$col,26)
+    $labRes.Left = $cmbRes.Left; $labPort.Left = 36+2*$col; $txtPort.Left = $labPort.Left
+    $btnBatch.SetBounds($w-134,98,122,30); $btnComboAdd.SetBounds($w-290,98,146,30)
+    $txtProxyCustom.Width = [Math]::Max(80,$w-511)
+    $bottom = [Math]::Max(230,$h-40)
+    $lvCombo.SetBounds(12,179,$w-24,$bottom-187)
+    $btnComboEdit.SetBounds(12,$bottom,72,30); $btnComboRename.SetBounds(92,$bottom,92,30)
+    $btnSwitch.SetBounds(192,$bottom,100,30); $btnProbe.SetBounds(300,$bottom,100,30)
+    $btnAddress.SetBounds(408,$bottom,98,30); $btnComboDel.SetBounds($w-115,$bottom,103,30)
+    $flex = [Math]::Max(210,$lvCombo.ClientSize.Width-398)
+    $widths = @(76,94,[int]($flex*0.36),[int]($flex*0.32),[int]($flex*0.32),201)
+    for ($i=0;$i -lt $widths.Count;$i++) { $lvCombo.Columns[$i].Width = $widths[$i] }
+}
+$tabCombo.Add_SizeChanged({ Resize-PortPage }); $lvCombo.Add_SelectedIndexChanged({ Update-PortActions })
+
+function Resize-RunPage {
+    $w=$tabRun.ClientSize.Width; $h=$tabRun.ClientSize.Height
+    if ($w -lt 300) { return }
+    $txtRunExe.SetBounds(12,36,$w-144,26); $btnExePick.SetBounds($w-122,33,110,30)
+    $btnTail.SetBounds(12,$h-40,110,30); $txtLog.SetBounds(12,202,$w-24,[Math]::Max(28,$h-252))
+    $lblCfgPath.Width=$w-24
+}
+foreach ($ctl in @($btnTail,$txtLog,$txtRunExe,$btnExePick)) { $ctl.Anchor = 'Top,Left' }
+$tabRun.Add_SizeChanged({ Resize-RunPage })
+$lblCfgPath.AutoEllipsis = $true; $lblRunStatus.AutoSize = $false
+$lblRunStatus.SetBounds(12,141,800,25)
+$form.Add_ClientSizeChanged({ Resize-Workspace })
+$tabs.Add_SelectedIndexChanged({ Resize-Node; Resize-Proxy; Resize-PortPage; Resize-RunPage })
+$form.Add_Shown({ Resize-Workspace; Resize-Node; Resize-Proxy; Resize-PortPage; Resize-RunPage; Update-PortActions })
+$form.Add_FormClosed({ Stop-ExitTests })
+$area = [Windows.Forms.Screen]::FromControl($form).WorkingArea
+$form.MinimumSize = New-Object Drawing.Size(985,590)
+$form.Size = New-Object Drawing.Size([Math]::Min(1120,$area.Width),[Math]::Min(840,$area.Height))
+Resize-Workspace
+
 try {
-    Load-State
-    Fill-ListView $lvFast $script:FastNodes
-    Fill-ListView $lvRes $script:ResProxies
-    Refresh-ComboBoxes
+    Initialize-Library
     Update-ModeUI
-    Log-Info "工具已启动，目录：$($script:BaseDir)"
-    Log-Info '无头模式：工具在后台无控制台进程里运行；Mihomo 未自动启动，需要时到第 4 页手动点「启动 Mihomo」'
-    Log-Info "已载入：高速节点 $($script:FastNodes.Count) 条、住宅 IP $($script:ResProxies.Count) 条、端口 $($script:Combos.Count) 条（含组合与单独）"
-    Log-Info '配置文件不用加载、不用填名、不用保存：打开工具时已默认读同文件夹 config.yaml，之后改动列表会自动写回 config.yaml，第 4 页直接用它检查 / 启动'
-    $loadedCfg = Load-ConfigYamlOnStart
-    if (-not $loadedCfg) { Log-Info "未从 config.yaml 装入：当前列表为上次保存的 高速节点 $($script:FastNodes.Count) 条、住宅 IP $($script:ResProxies.Count) 条、端口 $($script:Combos.Count) 条" }
-    if (Test-Path -LiteralPath (Join-Path $script:BaseDir 'mihomo.exe')) { Log-Info '已找到同文件夹的 mihomo.exe' }
-    else { Log-Warn '同文件夹没找到 mihomo.exe，启动前请在第 4 页确认 exe 路径' }
+    if ([IO.File]::Exists($script:OwnerFile)) {
+        try {
+            $owner = [IO.File]::ReadAllText($script:OwnerFile) | ConvertFrom-Json
+            $prior = Get-Process -Id $owner.pid -ErrorAction Stop
+            if ($prior.Path -eq $owner.exe -and $prior.StartTime.ToUniversalTime().Ticks.ToString() -eq $owner.started -and
+                [IO.Path]::GetDirectoryName([string]$owner.config) -eq $script:BaseDir) {
+                $script:MihomoProc = $prior; $script:RunningDigest = $owner.digest; $script:RunningConfig = $owner.config
+                $txtRunExe.Text = $prior.Path
+                $lblHeadStatus.Text = "● Mihomo 运行中（PID $($prior.Id)）"
+                $lblHeadStatus.ForeColor = [Drawing.Color]::LightGreen
+            }
+        } catch { Log-Info '上次启动的内核已退出' }
+    }
+    Log-Info "已载入 $($script:FastNodes.Count) 个节点、$($script:ResProxies.Count) 个住宅 IP、$($script:Combos.Count) 个端口"
+    Update-RunActions
     [void]$form.ShowDialog()
 } catch {
     Write-ErrLog "窗口运行失败: $($_.Exception.Message)`r`n$($_.ScriptStackTrace)"
@@ -1665,3 +2027,5 @@ try {
     [System.Windows.Forms.MessageBox]::Show("出错了: $($_.Exception.Message)`r`n详情看同文件夹 mihomo-tool-error.log", 'Mihomo 工具') | Out-Null
     exit 1
 }
+
+finally { $guiLock.ReleaseMutex(); $guiLock.Dispose() }
